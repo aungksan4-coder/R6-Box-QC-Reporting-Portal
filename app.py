@@ -1,5 +1,6 @@
 import json
 import os
+import textwrap
 import urllib.parse
 from datetime import timedelta
 from PIL import Image
@@ -9,35 +10,34 @@ import streamlit as st
 from supabase import create_client
 
 # =========================================================================
-# --- GLOBAL DATAFRAME OVERRIDE (Google Sheets Pivot Style - Fixed Header) ---
+# --- GLOBAL DATAFRAME OVERRIDE & PIVOT DRILL-DOWN (Google Sheets Style) ---
 # =========================================================================
 _original_dataframe = st.dataframe
+
 
 def _custom_styled_html_dataframe(data, *args, **kwargs):
     if isinstance(data, pd.DataFrame):
         display_df = data.copy()
-        
+
         # (၁) Index ခေါင်းစဉ် (ဥပမာ REGION) အောက်ရောက်နေတာကို ပြင်ရန်
         if not isinstance(display_df.index, pd.RangeIndex):
-            # Data တွက်ချက်မှုကြောင့် Index Name ပျောက်သွားခဲ့ရင် 'TEAM' ဟု အမည်ပေးမည်
             if display_df.index.name is None:
                 display_df.index.name = "TEAM"
             display_df = display_df.reset_index()
-        
+
         # (၂) Column ခေါင်းစဉ်များကို စာလုံးအကြီး (UPPERCASE) ပြောင်းရန်
         new_columns = []
         for col in display_df.columns:
             col_str = str(col).upper()
-            # Pandas မှ အလိုအလျောက် ပေးသော 'INDEX' အမည်ဖြစ်နေပါက 'TEAM' သို့ ပြောင်းရန်
             if col_str == "INDEX":
                 new_columns.append("TEAM")
             else:
                 new_columns.append(col_str)
         display_df.columns = new_columns
-            
+
         # (၃) 0,1,2 အညွှန်းနံပါတ်များ မပေါ်စေရန် index=False ဖြင့် HTML ပြောင်းပါမယ်
         html_table = display_df.to_html(index=False, classes="g-sheet-pivot", escape=False)
-        
+
         custom_html = f"""
 <style>
 .table-wrapper {{
@@ -75,6 +75,19 @@ def _custom_styled_html_dataframe(data, *args, **kwargs):
 .g-sheet-pivot tbody tr:hover td {{
     background-color: #F1F3F4;
 }}
+/* Clickable Pivot Number Style */
+.g-sheet-pivot a.pivot-cell-link {{
+    color: #202124;
+    text-decoration: none;
+    display: block;
+    width: 100%;
+    cursor: pointer;
+}}
+.g-sheet-pivot a.pivot-cell-link:hover {{
+    color: #1A73E8;
+    font-weight: bold;
+    text-decoration: underline;
+}}
 </style>
 <div class="table-wrapper">
 {html_table}
@@ -82,12 +95,139 @@ def _custom_styled_html_dataframe(data, *args, **kwargs):
 """
         st.markdown(custom_html, unsafe_allow_html=True)
         return
-    
+
     return _original_dataframe(data, *args, **kwargs)
+
 
 # Portal တစ်ခုလုံးရှိ st.dataframe အားလုံးကို အစားထိုးခြင်း
 st.dataframe = _custom_styled_html_dataframe
+
+
+# --- PIVOT DETAIL POPUP (MODAL) ---
+def _render_detail_content(detail_df, id_col, file_prefix):
+    total_rows = len(detail_df)
+    if id_col and id_col in detail_df.columns:
+        uniq_cnt = detail_df[id_col].astype(str).str.strip().nunique()
+        st.caption(f"📊 Total Rows: **{total_rows}** | Unique ({id_col}): **{uniq_cnt}**")
+        show_unique = st.checkbox(
+            f"Show Unique '{id_col}' Only (Duplicate များဖျောက်ရန်)",
+            value=False,
+            key=f"uniq_chk_{file_prefix}"
+        )
+        if show_unique:
+            detail_df = detail_df.drop_duplicates(subset=[id_col])
+    else:
+        st.caption(f"📊 Total Rows: **{total_rows}**")
+
+    # Detail Table ကို Search / Sort / Copy လုပ်လို့ရအောင် မူလ st.dataframe ဖြင့်ပြမည်
+    _original_dataframe(detail_df, use_container_width=True, hide_index=True)
+
+    csv_bytes = detail_df.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="📥 Download Detail (CSV)",
+        data=csv_bytes,
+        file_name=f"{file_prefix}_detail.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+
+if hasattr(st, "dialog"):
+    @st.dialog("📋 Pivot Detail View", width="large")
+    def show_pivot_detail_modal(title, detail_df, id_col, file_prefix):
+        st.markdown(f"#### {title}")
+        _render_detail_content(detail_df, id_col, file_prefix)
+else:
+    def show_pivot_detail_modal(title, detail_df, id_col, file_prefix):
+        with st.expander(f"📋 {title}", expanded=True):
+            _render_detail_content(detail_df, id_col, file_prefix)
+
+
+# --- DRILLABLE PIVOT HELPER ---
+def render_drillable_pivot(pivot_df, raw_df, row_col, col_col, table_id, title, id_col=None):
+    if pivot_df is None or pivot_df.empty:
+        st.dataframe(pivot_df, use_container_width=True)
+        return
+
+    safe_table_id = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(table_id))
+
+    # ၁။ နှိပ်လိုက်သော Cell ရှိ/မရှိ စစ်ဆေးပြီး Popup ဖွင့်ခြင်း
+    if st.query_params.get("drill_tbl") == safe_table_id:
+        d_row = st.query_params.get("drill_row", "")
+        d_col = st.query_params.get("drill_col", "")
+
+        # Popup ပိတ်ပြီးနောက် ထပ်မပွင့်စေရန် Query Params မှ ချက်ချင်းပြန်ဖျက်ခြင်း
+        for k in ("drill_tbl", "drill_row", "drill_col"):
+            if k in st.query_params:
+                del st.query_params[k]
+
+        detail_df = raw_df.copy()
+
+        # Row Filter (Grand Total မဟုတ်ပါက သက်ဆိုင်ရာ Team / Region / Reason ဖြင့် စစ်မည်)
+        if d_row != "Grand Total":
+            if isinstance(row_col, list):
+                row_vals = d_row.split(" | ")
+                for c_name, r_val in zip(row_col, row_vals):
+                    if c_name in detail_df.columns:
+                        detail_df = detail_df[detail_df[c_name].astype(str).str.strip() == r_val.strip()]
+            elif row_col in detail_df.columns:
+                detail_df = detail_df[detail_df[row_col].astype(str).str.strip() == d_row.strip()]
+
+        # Column Filter (Grand Total ဆိုလျှင် ဇယားတွင်ပြထားသော Status များအားလုံးကို ယူမည်)
+        if col_col in detail_df.columns:
+            if d_col.strip().lower() == "grand total":
+                valid_cols = [
+                    str(c).strip().lower()
+                    for c in pivot_df.columns
+                    if str(c).strip().lower() != "grand total"
+                ]
+                detail_df = detail_df[detail_df[col_col].astype(str).str.strip().str.lower().isin(valid_cols)]
+            else:
+                detail_df = detail_df[detail_df[col_col].astype(str).str.strip().str.lower() == d_col.strip().lower()]
+
+        modal_title = f"{title}  ➜  {d_row}  •  {d_col}"
+        safe_prefix = "".join(ch if ch.isalnum() else "_" for ch in f"{safe_table_id}_{d_row}_{d_col}")
+        show_pivot_detail_modal(modal_title, detail_df, id_col, safe_prefix)
+
+    # ၂။ 0 ထက်ကြီးသော နံပါတ်များကို Click နှိပ်နိုင်သော Link အဖြစ် ပြောင်းခြင်း
+    display_df = pivot_df.copy().astype(object)
+    base_params = {
+        k: v for k, v in st.query_params.to_dict().items()
+        if k not in ("drill_tbl", "drill_row", "drill_col")
+    }
+
+    orig_cols = list(display_df.columns)
+    for r_i, idx_val in enumerate(display_df.index):
+        if isinstance(idx_val, tuple):
+            row_label = " | ".join(str(x).strip() for x in idx_val)
+        else:
+            row_label = str(idx_val).strip()
+
+        for c_i, c in enumerate(orig_cols):
+            val = display_df.iloc[r_i, c_i]
+            try:
+                num_val = float(val)
+                if num_val > 0:
+                    disp_str = str(int(num_val)) if num_val.is_integer() else str(val)
+                    cell_params = {
+                        **base_params,
+                        "drill_tbl": safe_table_id,
+                        "drill_row": row_label,
+                        "drill_col": str(c).strip(),
+                    }
+                    href = "?" + urllib.parse.urlencode(cell_params)
+                    display_df.iloc[r_i, c_i] = (
+                        f'<a class="pivot-cell-link" href="{href}" target="_self" '
+                        f'title="Click to view detail">{disp_str}</a>'
+                    )
+                elif num_val == 0 and num_val.is_integer():
+                    display_df.iloc[r_i, c_i] = "0"
+            except (ValueError, TypeError):
+                pass
+
+    st.dataframe(display_df, use_container_width=True)
 # =========================================================================
+
 
 @st.cache_resource
 def init_supabase():
@@ -95,8 +235,10 @@ def init_supabase():
     key = st.secrets["SUPABASE_KEY"]
     return create_client(url, key)
 
+
 supabase = init_supabase()
 BUCKET_NAME = "box-gallery"
+
 
 def load_gallery_store():
     try:
@@ -104,6 +246,7 @@ def load_gallery_store():
         return json.loads(response.decode("utf-8"))
     except Exception:
         return {"overrides": {}, "deleted": []}
+
 
 def save_gallery_store(store):
     try:
@@ -116,13 +259,14 @@ def save_gallery_store(store):
     except Exception as e:
         st.error(f"Cloud sync error: {e}")
 
+
 def save_uploaded_file(uploaded_file, key, photo_num):
     if uploaded_file is None:
         return None
     try:
         ext = os.path.splitext(uploaded_file.name)[1]
         path = f"photos/{key}_photo{photo_num}{ext}"
-        
+
         supabase.storage.from_(BUCKET_NAME).upload(
             path=path,
             file=uploaded_file.getvalue(),
@@ -130,8 +274,8 @@ def save_uploaded_file(uploaded_file, key, photo_num):
         )
         return supabase.storage.from_(BUCKET_NAME).get_public_url(path)
     except Exception as e:
-            st.error(f"Image upload error: {e}")
-            return None
+        st.error(f"Image upload error: {e}")
+        return None
 
 
 def delete_storage_file(url_or_path):
@@ -160,6 +304,7 @@ def delete_storage_file(url_or_path):
     except Exception as e:
         st.error(f"Storage file deletion exception: {e}")
 
+
 def save_box_state():
     state_data = {
         "overrides": st.session_state.get("box_gallery_overrides", {}),
@@ -169,6 +314,7 @@ def save_box_state():
     st.session_state.box_store = state_data
     save_gallery_store(state_data)
 
+
 st.set_page_config(page_title="Operations Reporting Portal", layout="wide")
 
 # အပေါ်ဆုံးကို ပြန်တက်ရန်အတွက် မျက်စိဖြင့်မမြင်ရသော မှတ်တိုင်လေးတစ်ခု ဖန်တီးခြင်း
@@ -177,6 +323,7 @@ st.markdown("<div id='top-of-page'></div>", unsafe_allow_html=True)
 # Sheet IDs
 KEY_REPORT_SHEET_ID = "1LMyLbXSJOTpZUDCjJp6RrY_6slpEmYnLGH1vPqL-VxY"
 BOX_DATA_SHEET_ID = "1CIQgVNrAzm-WiuDPqcUxH59eSq5Oq15_qyts2fcX6A0"
+
 
 def load_global_date_settings(min_d, max_d):
     try:
@@ -189,6 +336,7 @@ def load_global_date_settings(min_d, max_d):
         # File မရှိသေးပါက Default Date ကိုသာ ပြပေးပါမည်
         return min_d, max_d
 
+
 def save_global_date_settings(start_date, end_date):
     try:
         data = {"start": start_date.strftime("%Y-%m-%d"), "end": end_date.strftime("%Y-%m-%d")}
@@ -200,7 +348,8 @@ def save_global_date_settings(start_date, end_date):
     except Exception as e:
         st.sidebar.error(f"Global date sync error: {e}")
 
-# --- DATA FETCHING (1-minute TTL) ---
+
+# --- DATA FETCHING (5-minute TTL) ---
 @st.cache_data(ttl=300)
 def fetch_sheet_tab(sheet_id: str, tab_name: str) -> pd.DataFrame:
     encoded_tab = urllib.parse.quote(tab_name)
@@ -208,6 +357,7 @@ def fetch_sheet_tab(sheet_id: str, tab_name: str) -> pd.DataFrame:
     df = pd.read_csv(csv_url)
     df.columns = df.columns.astype(str).str.strip()
     return df
+
 
 # --- PERSISTENT DATE PICKER HELPER ---
 def get_persistent_date_range(key_prefix: str, min_d, max_d):
@@ -245,6 +395,8 @@ def get_persistent_date_range(key_prefix: str, min_d, max_d):
         return s_d, s_d
 
     return global_s, global_e
+
+
 # --- PERSISTENT SORTING HELPER ---
 def sort_table_preserve_gt(df_table, sort_by="Grand Total", ascending=False):
     if df_table.empty or len(df_table) <= 1:
@@ -267,6 +419,7 @@ def sort_table_preserve_gt(df_table, sort_by="Grand Total", ascending=False):
             data_rows = data_rows.sort_values(by=sort_by, ascending=ascending)
 
     return pd.concat([data_rows, gt_rows])
+
 
 # --- HELPER PIVOT BUILDERS ---
 def build_count_and_pct_pivots(df_subset, index_col, columns_col, id_col, expected_cols=None):
@@ -295,7 +448,7 @@ def build_count_and_pct_pivots(df_subset, index_col, columns_col, id_col, expect
     pivot_cnt["Grand Total"] = pivot_cnt.sum(axis=1)
     gt_row = pivot_cnt.sum(axis=0)
     gt_row.name = "Grand Total"
-    
+
     cnt_table = pd.concat([pivot_cnt, gt_row.to_frame().T])
     cnt_table.index.name = index_col
 
@@ -312,6 +465,7 @@ def build_count_and_pct_pivots(df_subset, index_col, columns_col, id_col, expect
     pct_table = pd.concat([pct_raw, gt_pct_row.to_frame().T])
     pct_table.index.name = index_col
     return cnt_table, pct_table.map(lambda x: f"{x:.2f}%")
+
 
 def build_fail_category_pivot(df_subset, reason_col, region_col, id_col):
     if df_subset.empty:
@@ -342,13 +496,14 @@ def build_fail_category_pivot(df_subset, reason_col, region_col, id_col):
     final_table.index.name = "Fail Reason"
     return final_table
 
+
 # --- CHART HELPER FOR FIXED VS NOT FIX (Plotly Dark Style) ---
 def render_fixed_not_fix_chart(pivot_df, category_label="City"):
     if pivot_df.empty:
         return None
 
     plot_data = pivot_df[pivot_df.index != "Grand Total"].reset_index()
-    
+
     status_cols = [c for c in plot_data.columns if c != plot_data.columns[0] and c != "Grand Total"]
     active_cols = [c for c in status_cols if plot_data[c].sum() > 0]
     if not active_cols:
@@ -384,6 +539,7 @@ def render_fixed_not_fix_chart(pivot_df, category_label="City"):
     )
     return fig
 
+
 # --- REUSABLE BOX PIVOT & CHART COMPONENT ---
 def render_city_status_pivot_and_chart(tab_name, city_col_idx=0, site_code_col_idx=3, fix_status_col_idx=5):
     try:
@@ -395,8 +551,8 @@ def render_city_status_pivot_and_chart(tab_name, city_col_idx=0, site_code_col_i
 
         cols = list(df.columns)
         city_col = cols[city_col_idx] if len(cols) > city_col_idx else cols[0]
-        site_code_col = cols[site_code_col_idx] if len(cols) > site_code_col_idx else cols[min(2, len(cols)-1)]
-        fix_status_col = cols[fix_status_col_idx] if len(cols) > fix_status_col_idx else cols[min(4, len(cols)-1)]
+        site_code_col = cols[site_code_col_idx] if len(cols) > site_code_col_idx else cols[min(2, len(cols) - 1)]
+        fix_status_col = cols[fix_status_col_idx] if len(cols) > fix_status_col_idx else cols[min(4, len(cols) - 1)]
 
         df_proc = df.dropna(subset=[city_col, fix_status_col]).copy()
         df_proc[city_col] = df_proc[city_col].astype(str).str.strip()
@@ -418,7 +574,15 @@ def render_city_status_pivot_and_chart(tab_name, city_col_idx=0, site_code_col_i
         gt_row.name = "Grand Total"
         final_table = pd.concat([pivot_df, gt_row.to_frame().T])
 
-        st.dataframe(final_table, use_container_width=True)
+        render_drillable_pivot(
+            final_table,
+            df_proc,
+            city_col,
+            fix_status_col,
+            f"box_sum_{tab_name}",
+            tab_name,
+            id_col=site_code_col
+        )
 
         fig = render_fixed_not_fix_chart(pivot_df, category_label=city_col)
         if fig:
@@ -426,6 +590,7 @@ def render_city_status_pivot_and_chart(tab_name, city_col_idx=0, site_code_col_i
 
     except Exception as e:
         st.error(f"Error loading '{tab_name}': {e}")
+
 
 # --- REUSABLE BRACKET PIVOT & CHART COMPONENT ---
 def render_bracket_pivot_and_chart(df_bracket, rootcause_val):
@@ -435,9 +600,9 @@ def render_bracket_pivot_and_chart(df_bracket, rootcause_val):
 
     cols = list(df_bracket.columns)
     city_col = cols[0] if len(cols) > 0 else "City"
-    site_code_col = cols[3] if len(cols) > 3 else cols[min(2, len(cols)-1)]
-    rootcause_col = cols[4] if len(cols) > 4 else cols[min(3, len(cols)-1)]
-    fix_status_col = cols[6] if len(cols) > 6 else cols[min(5, len(cols)-1)]
+    site_code_col = cols[3] if len(cols) > 3 else cols[min(2, len(cols) - 1)]
+    rootcause_col = cols[4] if len(cols) > 4 else cols[min(3, len(cols) - 1)]
+    fix_status_col = cols[6] if len(cols) > 6 else cols[min(5, len(cols) - 1)]
 
     df_sub = df_bracket[
         df_bracket[rootcause_col].astype(str).str.strip().str.lower() == rootcause_val.strip().lower()
@@ -448,7 +613,9 @@ def render_bracket_pivot_and_chart(df_bracket, rootcause_val):
         return
 
     df_sub[city_col] = df_sub[city_col].astype(str).str.strip()
-    df_sub[fix_status_col] = df_sub[fix_status_col].astype(str).str.strip()
+    df_sub[fix_status_col] = df_sub[fix_status_col].astype(str).str.strip().apply(
+        lambda x: "Fixed" if x.lower() == "fixed" else ("not Fix" if x.lower() in ["not fix", "notfix"] else x)
+    )
     df_sub[site_code_col] = df_sub[site_code_col].astype(str).str.strip()
 
     pivot_df = pd.pivot_table(
@@ -459,14 +626,6 @@ def render_bracket_pivot_and_chart(df_bracket, rootcause_val):
         aggfunc="nunique",
         fill_value=0
     )
-
-    col_map = {}
-    for c in pivot_df.columns:
-        if str(c).strip().lower() == "fixed":
-            col_map[c] = "Fixed"
-        elif str(c).strip().lower() in ["not fix", "notfix"]:
-            col_map[c] = "not Fix"
-    pivot_df = pivot_df.rename(columns=col_map)
 
     for col_name in ["Fixed", "not Fix"]:
         if col_name not in pivot_df.columns:
@@ -479,11 +638,20 @@ def render_bracket_pivot_and_chart(df_bracket, rootcause_val):
     gt_row.name = "Grand Total"
     final_table = pd.concat([pivot_df, gt_row.to_frame().T])
 
-    st.dataframe(final_table, use_container_width=True)
+    render_drillable_pivot(
+        final_table,
+        df_sub,
+        city_col,
+        fix_status_col,
+        f"bracket_{rootcause_val}",
+        rootcause_val,
+        id_col=site_code_col
+    )
 
     fig = render_fixed_not_fix_chart(pivot_df, category_label=city_col)
     if fig:
         st.plotly_chart(fig, use_container_width=True)
+
 
 # --- MAIN NAVIGATION ---
 st.sidebar.title("☰ Navigation Menu")
@@ -499,7 +667,8 @@ selected_page = st.sidebar.selectbox(
     "Select Page",
     ["Key Report Data", "MSOps6 & FiberOps6 Box Data"],
     index=0 if default_page == "Key Report Data" else 1,
-    key="page_navigation_selectbox")
+    key="page_navigation_selectbox"
+)
 st.query_params["page"] = selected_page
 
 st.sidebar.markdown("---")
@@ -508,9 +677,14 @@ st.sidebar.markdown("---")
 # PAGE 1: KEY REPORT DATA
 # ==============================================================================
 if selected_page == "Key Report Data":
+    cat_options = ["Key QC", "Box QC", "Cross Team QC"]
+    default_cat = qp.get("category", "Key QC")
     category = st.sidebar.radio(
-        "Select View Category", 
-        ["Key QC", "Box QC", "Cross Team QC"])
+        "Select View Category",
+        cat_options,
+        index=cat_options.index(default_cat) if default_cat in cat_options else 0
+    )
+    st.query_params["category"] = category
     st.sidebar.markdown("---")
 
     st.sidebar.header("📊 Persistent Sorting")
@@ -520,7 +694,8 @@ if selected_page == "Key Report Data":
     sort_by_choice = st.sidebar.selectbox(
         "Sort Rows By",
         ["Grand Total", "Team / Category Name", "Pass", "Fail"],
-        index=["Grand Total", "Team / Category Name", "Pass", "Fail"].index(default_sort_by) if default_sort_by in ["Grand Total", "Team / Category Name", "Pass", "Fail"] else 0,
+        index=["Grand Total", "Team / Category Name", "Pass", "Fail"].index(default_sort_by)
+        if default_sort_by in ["Grand Total", "Team / Category Name", "Pass", "Fail"] else 0,
         key="sort_by_widget"
     )
 
@@ -550,10 +725,10 @@ if selected_page == "Key Report Data":
             df_raw = fetch_sheet_tab(KEY_REPORT_SHEET_ID, "Key Raw")
             cols = list(df_raw.columns)
 
-            id_col = st.sidebar.selectbox("Count ID Column (Col C)", cols, index=min(2, len(cols)-1))
-            city_col = st.sidebar.selectbox("City Column (Col D)", cols, index=min(3, len(cols)-1))
-            team_col = st.sidebar.selectbox("Team Column (Col G)", cols, index=min(6, len(cols)-1))
-            status_col = st.sidebar.selectbox("Status Column (Col J)", cols, index=min(9, len(cols)-1))
+            id_col = st.sidebar.selectbox("Count ID Column (Col C)", cols, index=min(2, len(cols) - 1))
+            city_col = st.sidebar.selectbox("City Column (Col D)", cols, index=min(3, len(cols) - 1))
+            team_col = st.sidebar.selectbox("Team Column (Col G)", cols, index=min(6, len(cols) - 1))
+            status_col = st.sidebar.selectbox("Status Column (Col J)", cols, index=min(9, len(cols) - 1))
 
             date_cols = [c for c in cols if "date" in c.lower() or "time" in c.lower()]
             date_col = st.sidebar.selectbox("Date Column", date_cols if date_cols else cols)
@@ -575,13 +750,15 @@ if selected_page == "Key Report Data":
             st.markdown("#### **MDY Key QC**")
             mdy_data = df_filtered[df_filtered[city_col] == "MDY"]
             mdy_cnt, mdy_pct = build_count_and_pct_pivots(mdy_data, team_col, status_col, id_col, ["Bypass", "Fail", "Pass"])
-            
+
             mdy_cnt = sort_table_preserve_gt(mdy_cnt, sort_by_choice, is_ascending)
             mdy_pct = sort_table_preserve_gt(mdy_pct, sort_by_choice, is_ascending)
 
             c1, c2 = st.columns(2)
-            with c1: st.dataframe(mdy_cnt, use_container_width=True)
-            with c2: st.dataframe(mdy_pct, use_container_width=True)
+            with c1:
+                render_drillable_pivot(mdy_cnt, mdy_data, team_col, status_col, "key_qc_mdy", "MDY Key QC", id_col=id_col)
+            with c2:
+                st.dataframe(mdy_pct, use_container_width=True)
 
             st.markdown("---")
 
@@ -593,8 +770,10 @@ if selected_page == "Key Report Data":
             reg_pct = sort_table_preserve_gt(reg_pct, sort_by_choice, is_ascending)
 
             c3, c4 = st.columns(2)
-            with c3: st.dataframe(reg_cnt, use_container_width=True)
-            with c4: st.dataframe(reg_pct, use_container_width=True)
+            with c3:
+                render_drillable_pivot(reg_cnt, reg_data, team_col, status_col, "key_qc_reg", "Regional Key QC", id_col=id_col)
+            with c4:
+                st.dataframe(reg_pct, use_container_width=True)
 
         except Exception as e:
             st.error(f"Error loading Key QC view: {e}")
@@ -605,11 +784,11 @@ if selected_page == "Key Report Data":
             df_raw = fetch_sheet_tab(KEY_REPORT_SHEET_ID, "Box Raw")
             cols = list(df_raw.columns)
 
-            box_col = st.sidebar.selectbox("Box Name Column (Col C)", cols, index=min(2, len(cols)-1))
-            region_col = st.sidebar.selectbox("Region Column (Col E)", cols, index=min(4, len(cols)-1))
-            final_status_col = st.sidebar.selectbox("Final Status Column (Col P)", cols, index=min(15, len(cols)-1))
-            fail_status_col = st.sidebar.selectbox("Fail Status Column (Col Q)", cols, index=min(16, len(cols)-1))
-            fail_reason_col = st.sidebar.selectbox("Fail Reason Column (Col R)", cols, index=min(17, len(cols)-1))
+            box_col = st.sidebar.selectbox("Box Name Column (Col C)", cols, index=min(2, len(cols) - 1))
+            region_col = st.sidebar.selectbox("Region Column (Col E)", cols, index=min(4, len(cols) - 1))
+            final_status_col = st.sidebar.selectbox("Final Status Column (Col P)", cols, index=min(15, len(cols) - 1))
+            fail_status_col = st.sidebar.selectbox("Fail Status Column (Col Q)", cols, index=min(16, len(cols) - 1))
+            fail_reason_col = st.sidebar.selectbox("Fail Reason Column (Col R)", cols, index=min(17, len(cols) - 1))
 
             date_cols = [c for c in cols if "date" in c.lower() or "time" in c.lower()]
             date_col = st.sidebar.selectbox("Date Column", date_cols if date_cols else cols)
@@ -619,10 +798,10 @@ if selected_page == "Key Report Data":
 
             if not valid_dates.empty:
                 df_filtered = df_raw[(df_raw[date_col].dt.date >= s_d) & (df_raw[date_col].dt.date <= e_d)]
-                
+
                 lw_s_d, lw_e_d = s_d - timedelta(days=7), e_d - timedelta(days=7)
                 df_last_week = df_raw[(df_raw[date_col].dt.date >= lw_s_d) & (df_raw[date_col].dt.date <= lw_e_d)]
-                
+
                 date_hdr = f"({s_d.strftime('%d-%b-%Y')} to {e_d.strftime('%d-%b-%Y')})"
                 lw_date_hdr = f"({lw_s_d.strftime('%d-%b-%Y')} to {lw_e_d.strftime('%d-%b-%Y')})"
             else:
@@ -631,17 +810,17 @@ if selected_page == "Key Report Data":
                 date_hdr, lw_date_hdr = "", ""
 
             top_row_col, empty_col = st.columns(2)
-            
+
             with top_row_col:
                 st.markdown(f"**Box Ops QC (R6 MDY & R6 OC) {date_hdr}**")
                 try:
                     summary_df = fetch_sheet_tab(KEY_REPORT_SHEET_ID, "R6 Box QC Summary")
-                    
+
                     if len(summary_df.columns) >= 15:
                         sliced = summary_df.iloc[1:8, 11:15].copy()
                         if sliced.shape[1] == 4:
                             sliced.columns = ["Region", "No", "Yes", "Grand Total"]
-                        
+
                         def clean_number(val):
                             if pd.isna(val) or str(val).strip() == "" or str(val).lower() == "nan":
                                 return ""
@@ -653,31 +832,34 @@ if selected_page == "Key Report Data":
 
                         sliced = sliced.map(clean_number)
                         sliced = sliced[~sliced["Region"].astype(str).str.lower().isin(["region", "", "nan"])].reset_index(drop=True)
-                        
-                        # ဒီနေရာမှာ hide_index=True လေး ထည့်လိုက်ပါပြီ
+
                         st.dataframe(sliced, use_container_width=True, hide_index=True)
                     else:
-                        # ဒီနေရာမှာလည်း hide_index=True လေး ထည့်လိုက်ပါပြီ
                         st.dataframe(summary_df.fillna("").astype(str).head(8), use_container_width=True, hide_index=True)
                 except Exception:
                     st.info("Loading summary table...")
 
-            st.markdown("<br>", unsafe_allow_html=True) # အပေါ်နဲ့ အောက် ဇယားတွေကြား space လေးခြားရန်
-            
-            # --- (၂) ဒုတိယ Row: အောက်က Table ၂ ခုကို Column အသစ် ၂ ခု ပြန်ခွဲပြီး ယှဉ်ပြပါမယ် ---
+            st.markdown("<br>", unsafe_allow_html=True)
+
             mid_col1, mid_col2 = st.columns(2)
 
             with mid_col1:
                 st.markdown("**R6 Box Touch Pass/ Fail Result**")
                 cnt_pf, pct_pf = build_count_and_pct_pivots(df_filtered, region_col, final_status_col, box_col, ["Pass", "Fail"])
-                st.dataframe(sort_table_preserve_gt(cnt_pf, sort_by_choice, is_ascending), use_container_width=True)
+                render_drillable_pivot(
+                    sort_table_preserve_gt(cnt_pf, sort_by_choice, is_ascending),
+                    df_filtered, region_col, final_status_col, "box_qc_pf", "R6 Box Touch Pass/Fail", id_col=box_col
+                )
                 st.dataframe(sort_table_preserve_gt(pct_pf, sort_by_choice, is_ascending), use_container_width=True)
 
             with mid_col2:
                 st.markdown("**R6 Fail Result ( Take Action and No Take Action)**")
-                fail_df = df_filtered[df_filtered[final_status_col].astype(str).str.upper() == "FAIL"]
+                fail_df = df_filtered[df_filtered[final_status_col].astype(str).str.strip().str.upper() == "FAIL"]
                 cnt_fr, pct_fr = build_count_and_pct_pivots(fail_df, region_col, fail_status_col, box_col, ["No Take Action", "Take Action"])
-                st.dataframe(sort_table_preserve_gt(cnt_fr, sort_by_choice, is_ascending), use_container_width=True)
+                render_drillable_pivot(
+                    sort_table_preserve_gt(cnt_fr, sort_by_choice, is_ascending),
+                    fail_df, region_col, fail_status_col, "box_qc_fr", "R6 Fail Result", id_col=box_col
+                )
                 st.dataframe(sort_table_preserve_gt(pct_fr, sort_by_choice, is_ascending), use_container_width=True)
 
             st.markdown("---")
@@ -687,13 +869,19 @@ if selected_page == "Key Report Data":
             with bot_col1:
                 st.markdown(f"**Fail Category** {date_hdr}")
                 fc_df = build_fail_category_pivot(fail_df, fail_reason_col, region_col, box_col)
-                st.dataframe(sort_table_preserve_gt(fc_df, sort_by_choice, is_ascending), use_container_width=True)
+                render_drillable_pivot(
+                    sort_table_preserve_gt(fc_df, sort_by_choice, is_ascending),
+                    fail_df.dropna(subset=[fail_reason_col]), fail_reason_col, region_col, "box_qc_fc", "Fail Category", id_col=box_col
+                )
 
             with bot_col2:
                 st.markdown(f"**Last Week Fail Category** {lw_date_hdr}")
-                lw_fail_df = df_last_week[df_last_week[final_status_col].astype(str).str.upper() == "FAIL"]
+                lw_fail_df = df_last_week[df_last_week[final_status_col].astype(str).str.strip().str.upper() == "FAIL"]
                 lw_fc_df = build_fail_category_pivot(lw_fail_df, fail_reason_col, region_col, box_col)
-                st.dataframe(sort_table_preserve_gt(lw_fc_df, sort_by_choice, is_ascending), use_container_width=True)
+                render_drillable_pivot(
+                    sort_table_preserve_gt(lw_fc_df, sort_by_choice, is_ascending),
+                    lw_fail_df.dropna(subset=[fail_reason_col]), fail_reason_col, region_col, "box_qc_lw_fc", "Last Week Fail Category", id_col=box_col
+                )
 
         except Exception as e:
             st.error(f"Error loading Box QC view: {e}")
@@ -704,11 +892,11 @@ if selected_page == "Key Report Data":
             df_raw = fetch_sheet_tab(KEY_REPORT_SHEET_ID, "Cross Team Raw")
             cols = list(df_raw.columns)
 
-            team_col = st.sidebar.selectbox("Team Column (Col C)", cols, index=min(2, len(cols)-1))
-            box_req_col = st.sidebar.selectbox("Engineer Request Box (Col D)", cols, index=min(3, len(cols)-1))
-            final_status_col = st.sidebar.selectbox("Final Status Column (Col K)", cols, index=min(10, len(cols)-1))
-            region_col = st.sidebar.selectbox("Region Column (Col N)", cols, index=min(13, len(cols)-1))
-            fail_status_col = st.sidebar.selectbox("Fail Status Column (Col P)", cols, index=min(15, len(cols)-1))
+            team_col = st.sidebar.selectbox("Team Column (Col C)", cols, index=min(2, len(cols) - 1))
+            box_req_col = st.sidebar.selectbox("Engineer Request Box (Col D)", cols, index=min(3, len(cols) - 1))
+            final_status_col = st.sidebar.selectbox("Final Status Column (Col K)", cols, index=min(10, len(cols) - 1))
+            region_col = st.sidebar.selectbox("Region Column (Col N)", cols, index=min(13, len(cols) - 1))
+            fail_status_col = st.sidebar.selectbox("Fail Status Column (Col P)", cols, index=min(15, len(cols) - 1))
 
             date_cols = [c for c in cols if "date" in c.lower() or "time" in c.lower()]
             date_col = st.sidebar.selectbox("Date Column", date_cols if date_cols else cols)
@@ -737,7 +925,10 @@ if selected_page == "Key Report Data":
                     cnt_pf, pct_pf = build_count_and_pct_pivots(
                         reg_df, team_col, final_status_col, box_req_col, expected_cols=["Pass", "Fail"]
                     )
-                    st.dataframe(sort_table_preserve_gt(cnt_pf, sort_by_choice, is_ascending), use_container_width=True)
+                    render_drillable_pivot(
+                        sort_table_preserve_gt(cnt_pf, sort_by_choice, is_ascending),
+                        reg_df, team_col, final_status_col, f"cross_qc_pf_{reg}", f"R6 {reg} Box Touch Pass/Fail", id_col=box_req_col
+                    )
                     st.dataframe(sort_table_preserve_gt(pct_pf, sort_by_choice, is_ascending), use_container_width=True)
 
                 with col2:
@@ -746,32 +937,39 @@ if selected_page == "Key Report Data":
                     cnt_fr, pct_fr = build_count_and_pct_pivots(
                         fail_only_df, team_col, fail_status_col, box_req_col, expected_cols=["No Take Action", "Take Action"]
                     )
-                    st.dataframe(sort_table_preserve_gt(cnt_fr, sort_by_choice, is_ascending), use_container_width=True)
+                    render_drillable_pivot(
+                        sort_table_preserve_gt(cnt_fr, sort_by_choice, is_ascending),
+                        fail_only_df, team_col, fail_status_col, f"cross_qc_fr_{reg}", f"R6 {reg} Fail Result", id_col=box_req_col
+                    )
                     st.dataframe(sort_table_preserve_gt(pct_fr, sort_by_choice, is_ascending), use_container_width=True)
 
                 st.markdown("---")
 
         except Exception as e:
             st.error(f"Error loading Cross Team QC view: {e}")
-            
+
 # ==============================================================================
 # PAGE 2: MSOps6 & FiberOps6 Box Data
 # ==============================================================================
 elif selected_page == "MSOps6 & FiberOps6 Box Data":
-
+    view_options = [
+        "Box Summary",
+        "Bracket Summary",
+        "Box Issue Weekly Fixed & Backlog",
+        "📷 Photo for Box Fixed & Issues"
+    ]
+    default_view = qp.get("view_mode", "Box Summary")
     view_mode = st.sidebar.radio(
         "Select Box Analysis View",
-        [
-            "Box Summary",
-            "Bracket Summary",
-                        "Box Issue Weekly Fixed & Backlog",
-            "📷 Photo for Box Fixed & Issues"
-        ])
+        view_options,
+        index=view_options.index(default_view) if default_view in view_options else 0
+    )
+    st.query_params["view_mode"] = view_mode
     st.sidebar.markdown("---")
 
     # --- VIEW 1: COMBINED BOX SUMMARY ---
     if view_mode == "Box Summary":
-        
+
         # ROW 1: Clean Box Inside vs. Maintain Box
         r1_col1, r1_col2 = st.columns(2)
 
@@ -786,8 +984,8 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                     cols = list(df_clean.columns)
                     city_col = cols[0] if len(cols) > 0 else "City"
                     team_col = cols[1] if len(cols) > 1 and "team" in str(cols[1]).lower() else None
-                    site_code_col = cols[3] if len(cols) > 3 else cols[min(2, len(cols)-1)]
-                    fix_status_col = cols[5] if len(cols) > 5 else cols[min(4, len(cols)-1)]
+                    site_code_col = cols[3] if len(cols) > 3 else cols[min(2, len(cols) - 1)]
+                    fix_status_col = cols[5] if len(cols) > 5 else cols[min(4, len(cols) - 1)]
 
                     df_clean_proc = df_clean.dropna(subset=[city_col, fix_status_col]).copy()
                     df_clean_proc[city_col] = df_clean_proc[city_col].astype(str).str.strip()
@@ -816,7 +1014,15 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                     gt_row.name = "Grand Total"
                     final_clean_table = pd.concat([pivot_clean, gt_row.to_frame().T])
 
-                    st.dataframe(final_clean_table, use_container_width=True)
+                    render_drillable_pivot(
+                        final_clean_table,
+                        df_clean_proc,
+                        index_cols,
+                        fix_status_col,
+                        "box_sum_clean",
+                        "Need to Clean Box Inside",
+                        id_col=site_code_col
+                    )
 
                     fig_clean = render_fixed_not_fix_chart(pivot_clean, category_label=city_col)
                     if fig_clean:
@@ -890,11 +1096,10 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
         except Exception as e:
             st.error(f"Error loading 'Bracket Issue': {e}")
 
-      # --- VIEW: BOX ISSUE WEEKLY FIXED & BACKLOG ---
+    # --- VIEW: BOX ISSUE WEEKLY FIXED & BACKLOG ---
     elif view_mode == "Box Issue Weekly Fixed & Backlog":
         st.markdown("### Box Issue Weekly Fixed")
-        
-        import textwrap
+
         def wrap_labels(label_str, width=15):
             """စာလုံးအရေအတွက် 'width' ကျော်ပါက <br> ဖြင့် line break လုပ်ပေးမည်"""
             if pd.isna(label_str):
@@ -906,45 +1111,35 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
             # ၁။ FIRST DATA: Box Issues Weekly Backlog
             # ==========================================
             st.markdown("### Box Issues Weekly Incomes Backlog")
-            
-            # Backlog Sheet မှ Data ဆွဲယူခြင်း
+
             df_backlog_main = fetch_sheet_tab(BOX_DATA_SHEET_ID, "Weekly Box Issue Incomes BackLog")
-            
-            # (၁) Backlog Sheet ၏ ကိုယ်ပိုင် Date Header များကို Column B မှ E (Index 1, 2, 3, 4) မှ တိုက်ရိုက်ဆွဲယူခြင်း
+
+            # Backlog Sheet ၏ ကိုယ်ပိုင် Date Header များကို Column B မှ E (Index 1, 2, 3, 4) မှ တိုက်ရိုက်ဆွဲယူခြင်း
             backlog_week_cols = [str(c).strip() for c in df_backlog_main.columns[1:5]]
-            
-            # Chart အရောင်များ (Backlog အတွက်)
+
             chart_colors_bl = {
-                backlog_week_cols[0]: "#4285F4", 
-                backlog_week_cols[1]: "#EA4335", 
-                backlog_week_cols[2]: "#FBBC04", 
+                backlog_week_cols[0]: "#4285F4",
+                backlog_week_cols[1]: "#EA4335",
+                backlog_week_cols[2]: "#FBBC04",
                 backlog_week_cols[3]: "#34A853"
             }
 
-            # Backlog Data သည် Column A မှ E အထိ (Index 0, 1, 2, 3, 4) တွင်ရှိသဖြင့် 0:5 ကို ယူပါမည်
             df_backlog = df_backlog_main.iloc[0:8, 0:5].copy()
             df_backlog.columns = ["Rootcause"] + backlog_week_cols
-            
-            # NaN အပို Row များဖျက်ခြင်း
             df_backlog = df_backlog.dropna(subset=["Rootcause"])
-            
-            # Data များကို Int ပြောင်းခြင်း
+
             for col in backlog_week_cols:
                 df_backlog[col] = pd.to_numeric(df_backlog[col], errors="coerce").fillna(0).astype(int)
-            
-            # Backlog ဇယား ပြသခြင်း
+
             st.dataframe(df_backlog, use_container_width=True)
-            
-            # Chart အတွက် "Total" ဖယ်ထုတ်ခြင်း 
+
             df_chart_bl = df_backlog[df_backlog["Rootcause"].astype(str).str.strip().str.lower() != "total"].copy()
             df_chart_bl["Rootcause"] = df_chart_bl["Rootcause"].apply(lambda x: wrap_labels(x, width=15))
 
-            # Backlog Chart Data ဖန်တီးခြင်း
             df_melted_bl = df_chart_bl.melt(
                 id_vars=["Rootcause"], value_vars=backlog_week_cols, var_name="Week", value_name="Count"
             )
-            
-            # Plotly Grouped Bar Chart ဆွဲခြင်း
+
             fig2 = px.bar(
                 df_melted_bl, x="Rootcause", y="Count", color="Week", barmode="group",
                 text="Count", title="Box Issues Weekly Backlog", color_discrete_map=chart_colors_bl
@@ -962,52 +1157,39 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
             # ၂။ SECOND DATA: Box Issues Weekly Fixed Report
             # ==========================================
             st.markdown("### Box Issues Weekly Fixed Report")
-            
-            # Main Summary Sheet မှ Data ဆွဲယူခြင်း
+
             df_main = fetch_sheet_tab(BOX_DATA_SHEET_ID, "Main Summary")
-            
-            # (၂) Fixed Report ၏ ကိုယ်ပိုင် Date Header များကို Column E မှ H (Index 4, 5, 6, 7) မှ တိုက်ရိုက်ဆွဲယူခြင်း
-            # Pandas က အပေါ်ဆုံးက 'Fixed' ဆိုတဲ့ စာသားနဲ့ Date ကို ပေါင်းဖတ်သွားတာကို ဖြတ်ထုတ်ပါမည်
+
             fixed_week_cols = []
             for c in df_main.columns[4:8]:
                 clean_c = str(c).strip()
-                # 'Fixed' ဆိုတဲ့စာသား အပိုပါနေရင် အလိုအလျောက် ဖယ်ရှားမည်
                 if "Fixed" in clean_c:
                     clean_c = clean_c.replace("Fixed", "").strip()
                 fixed_week_cols.append(clean_c)
-            
-            # Chart အရောင်များ (Fixed Report အတွက်)
+
             chart_colors_fixed = {
-                fixed_week_cols[0]: "#4285F4", 
-                fixed_week_cols[1]: "#EA4335", 
-                fixed_week_cols[2]: "#FBBC04", 
+                fixed_week_cols[0]: "#4285F4",
+                fixed_week_cols[1]: "#EA4335",
+                fixed_week_cols[2]: "#FBBC04",
                 fixed_week_cols[3]: "#34A853"
             }
-            
-            # Fixed Report Data သည် Column A နှင့် E, F, G, H (Index 0, 4, 5, 6, 7) တွင်ရှိပါသည်
+
             df_target = df_main.iloc[0:8, [0, 4, 5, 6, 7]].copy()
             df_target.columns = ["Rootcause"] + fixed_week_cols
-            
-            # NaN အပို Row များဖျက်ခြင်း
             df_target = df_target.dropna(subset=["Rootcause"])
-            
-            # Data များကို Int ပြောင်းခြင်း
+
             for col in fixed_week_cols:
                 df_target[col] = pd.to_numeric(df_target[col], errors="coerce").fillna(0).astype(int)
-            
-            # Fixed Report ဇယား ပြသခြင်း
+
             st.dataframe(df_target, use_container_width=True)
-            
-            # Chart အတွက် "Total" ဖယ်ထုတ်ခြင်း 
+
             df_chart = df_target[df_target["Rootcause"].astype(str).str.strip().str.lower() != "total"].copy()
             df_chart["Rootcause"] = df_chart["Rootcause"].apply(lambda x: wrap_labels(x, width=15))
 
-            # Fixed Report Chart Data ဖန်တီးခြင်း
             df_melted = df_chart.melt(
                 id_vars=["Rootcause"], value_vars=fixed_week_cols, var_name="Week", value_name="Count"
             )
-            
-            # Plotly Grouped Bar Chart ဆွဲခြင်း
+
             fig1 = px.bar(
                 df_melted, x="Rootcause", y="Count", color="Week", barmode="group",
                 text="Count", title="Box Issues Weekly Fixed Report", color_discrete_map=chart_colors_fixed
@@ -1020,7 +1202,7 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                 margin=dict(l=20, r=20, t=50, b=80), height=500
             )
             st.plotly_chart(fig1, use_container_width=True)
-            
+
         except Exception as e:
             st.error(f"Error loading Weekly Data: {e}")
 
@@ -1048,10 +1230,10 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
             # Sidebar controls for Box Data sheet selection
             st.sidebar.header("⚙️ Data Source & Mapping (Box Gallery)")
             box_tabs = [
-                "Need To Clean Box Inside", 
-                "Need to maintain Box", 
-                "Need To Install Pencil Kit Holder", 
-                "Need To Install Cable Holder", 
+                "Need To Clean Box Inside",
+                "Need to maintain Box",
+                "Need To Install Pencil Kit Holder",
+                "Need To Install Cable Holder",
                 "Bracket Issue"
             ]
             selected_tab = st.sidebar.selectbox("Select Sheet Tab", box_tabs)
@@ -1060,15 +1242,23 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                 df_raw = fetch_sheet_tab(BOX_DATA_SHEET_ID, selected_tab)
                 cols = list(df_raw.columns)
 
-                box_col = st.sidebar.selectbox("Box/Site ID Column", cols, index=min(3, max(0, len(cols)-1)))
+                box_col = st.sidebar.selectbox("Box/Site ID Column", cols, index=min(3, max(0, len(cols) - 1)))
                 ticket_col = st.sidebar.selectbox("Ticket Column (Optional)", [None] + cols, index=0)
                 region_col = st.sidebar.selectbox("City/Region Column", cols, index=0)
-                action_col = st.sidebar.selectbox("Action Status Column", cols, index=min(5, max(0, len(cols)-1)))
-                maint_col = st.sidebar.selectbox("Maintenance Status Column", cols, index=min(4, max(0, len(cols)-1)))
-                
+                action_col = st.sidebar.selectbox("Action Status Column", cols, index=min(5, max(0, len(cols) - 1)))
+                maint_col = st.sidebar.selectbox("Maintenance Status Column", cols, index=min(4, max(0, len(cols) - 1)))
+
                 img_cols = [c for c in cols if any(k in c.lower() for k in ["photo", "img", "image", "url", "link", "picture"])]
-                img1_col = st.sidebar.selectbox("Photo 1 URL Column", img_cols if img_cols else cols, index=0 if img_cols else min(len(cols)-2, max(0, len(cols)-1)))
-                img2_col = st.sidebar.selectbox("Photo 2 URL Column", img_cols if img_cols else cols, index=min(1, max(0, len(img_cols)-1)) if len(img_cols) > 1 else min(len(cols)-1, max(0, len(cols)-1)))
+                img1_col = st.sidebar.selectbox(
+                    "Photo 1 URL Column",
+                    img_cols if img_cols else cols,
+                    index=0 if img_cols else min(len(cols) - 2, max(0, len(cols) - 1))
+                )
+                img2_col = st.sidebar.selectbox(
+                    "Photo 2 URL Column",
+                    img_cols if img_cols else cols,
+                    index=min(1, max(0, len(img_cols) - 1)) if len(img_cols) > 1 else min(len(cols) - 1, max(0, len(cols) - 1))
+                )
 
                 def sync_max_items():
                     save_box_state()
@@ -1101,7 +1291,6 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
 
                 with ctrl_col3:
                     st.markdown("<br>", unsafe_allow_html=True)
-                    # Master save button triggers persistent storage update
                     save_requested = st.button("💾 Save Changes", key="save_box_gallery", type="primary", use_container_width=True)
 
                 cards_to_render = []
@@ -1176,9 +1365,7 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                             st.image(img1_val, use_container_width=True)
                             if st.button("❌ Remove Photo 1", key=f"rm1_box_{card_key}"):
                                 delete_storage_file(img1_val)
-                                # Explicitly overwrite with None in overrides
                                 st.session_state.box_gallery_overrides.setdefault(card_key, {})["img1"] = None
-                                # Reset file uploader widget state so it doesn't re-trigger
                                 if f"up1_box_{card_key}" in st.session_state:
                                     del st.session_state[f"up1_box_{card_key}"]
                                 save_box_state()
@@ -1187,7 +1374,6 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                             up_img1 = st.file_uploader("Upload Left Photo", type=["png", "jpg", "jpeg"], key=f"up1_box_{card_key}", label_visibility="collapsed")
                             if up_img1 is not None:
                                 saved_path = save_uploaded_file(up_img1, card_key, 1)
-                                # Overwrite the key with the new saved path
                                 st.session_state.box_gallery_overrides.setdefault(card_key, {})["img1"] = saved_path
                                 save_box_state()
                                 st.rerun()
@@ -1198,9 +1384,7 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                             st.image(img2_val, use_container_width=True)
                             if st.button("❌ Remove Photo 2", key=f"rm2_box_{card_key}"):
                                 delete_storage_file(img2_val)
-                                # Explicitly overwrite with None in overrides
                                 st.session_state.box_gallery_overrides.setdefault(card_key, {})["img2"] = None
-                                # Reset file uploader widget state so it doesn't re-trigger
                                 if f"up2_box_{card_key}" in st.session_state:
                                     del st.session_state[f"up2_box_{card_key}"]
                                 save_box_state()
@@ -1209,7 +1393,6 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
                             up_img2 = st.file_uploader("Upload Right Photo", type=["png", "jpg", "jpeg"], key=f"up2_box_{card_key}", label_visibility="collapsed")
                             if up_img2 is not None:
                                 saved_path = save_uploaded_file(up_img2, card_key, 2)
-                                # Overwrite the key with the new saved path
                                 st.session_state.box_gallery_overrides.setdefault(card_key, {})["img2"] = saved_path
                                 save_box_state()
                                 st.rerun()
@@ -1236,7 +1419,7 @@ elif selected_page == "MSOps6 & FiberOps6 Box Data":
 # ==============================================================================
 # BACK TO TOP BUTTON (ဖိုင်၏ အောက်ဆုံးတွင်သာ ထားပါ)
 # ==============================================================================
-st.markdown("<br><br>", unsafe_allow_html=True) # အောက်ခြေတွင် Space အနည်းငယ်ခြားရန်
+st.markdown("<br><br>", unsafe_allow_html=True)
 
 back_to_top_html = """
 <div style="text-align: right; padding-right: 20px; margin-bottom: 20px;">
