@@ -12,7 +12,38 @@ from supabase import create_client
 # =========================================================================
 # --- GLOBAL DATAFRAME OVERRIDE & PIVOT DRILL-DOWN (Google Sheets Style) ---
 # =========================================================================
-_original_dataframe = st.dataframe
+if not hasattr(st, "_real_dataframe"):
+    st._real_dataframe = st.dataframe
+_original_dataframe = st._real_dataframe
+
+
+def _clean_nan_for_display(df_in):
+    if df_in.empty or df_in.shape[1] == 0:
+        return df_in.copy()
+    cols = []
+    for i in range(df_in.shape[1]):
+        s = df_in.iloc[:, i]
+        if pd.api.types.is_datetime64_any_dtype(s):
+            non_null = s.dropna()
+            if non_null.empty or (
+                (non_null.dt.hour == 0).all()
+                and (non_null.dt.minute == 0).all()
+                and (non_null.dt.second == 0).all()
+            ):
+                cleaned_col = s.dt.strftime("%Y-%m-%d").fillna("")
+            else:
+                cleaned_col = s.dt.strftime("%Y-%m-%d %H:%M:%S").fillna("")
+        else:
+            cleaned_col = s.astype(object).apply(
+                lambda v: ""
+                if (pd.isna(v) or (isinstance(v, str) and v.strip().lower() in ("nan", "none", "nat")))
+                else v
+            )
+        cols.append(cleaned_col)
+    out = pd.concat(cols, axis=1)
+    out.columns = df_in.columns
+    out.index = df_in.index
+    return out
 
 
 def _custom_styled_html_dataframe(data, *args, **kwargs):
@@ -35,8 +66,11 @@ def _custom_styled_html_dataframe(data, *args, **kwargs):
                 new_columns.append(col_str)
         display_df.columns = new_columns
 
-        # (၃) 0,1,2 အညွှန်းနံပါတ်များ မပေါ်စေရန် index=False ဖြင့် HTML ပြောင်းပါမယ်
-        html_table = display_df.to_html(index=False, classes="g-sheet-pivot", escape=False)
+        # (၃) NaN / None / NaT များကို အလွတ် (Blank) အဖြစ် ပြောင်းလဲခြင်း
+        display_df = _clean_nan_for_display(display_df)
+
+        # (၄) 0,1,2 အညွှန်းနံပါတ်များ မပေါ်စေရန် index=False ဖြင့် HTML ပြောင်းပါမယ်
+        html_table = display_df.to_html(index=False, classes="g-sheet-pivot", escape=False, na_rep="")
 
         custom_html = f"""
 <style>
@@ -119,10 +153,13 @@ def _render_detail_content(detail_df, id_col, file_prefix):
     else:
         st.caption(f"📊 Total Rows: **{total_rows}**")
 
-    # Detail Table ကို Search / Sort / Copy လုပ်လို့ရအောင် မူလ st.dataframe ဖြင့်ပြမည်
-    _original_dataframe(detail_df, use_container_width=True, hide_index=True)
+    # Detail Table နှင့် CSV တွင် NaN များမပေါ်စေရန် အလွတ် (Blank) ပြောင်းလဲခြင်း
+    clean_detail_df = _clean_nan_for_display(detail_df)
 
-    csv_bytes = detail_df.to_csv(index=False).encode("utf-8-sig")
+    # Detail Table ကို Portal Style အတိုင်း ပြသခြင်း
+    st.dataframe(clean_detail_df, use_container_width=True, hide_index=True)
+
+    csv_bytes = clean_detail_df.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
         label="📥 Download Detail (CSV)",
         data=csv_bytes,
